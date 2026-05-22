@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""
+╔══════════════════════════════════════════════════════════╗
+║         RODOK - RObust Developer Orchestrator Kontrol    ║
+║                  Single-File Command Centre              ║
+╚══════════════════════════════════════════════════════════╝
+Usage:
+    python RODOK.py inspect Report.md --project .
+    python RODOK.py fix Report.md --project . --interactive
+    python RODOK.py fix Report.md --project . --task 1 --dry-run
+    python RODOK.py fix Report.md --project . --critical-only --apply
+"""
+
+# ─────────────────────────── IMPORTS ───────────────────────────
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from typing import List
+
+from dotenv import load_dotenv
+from openai import OpenAI
+from rich.logging import RichHandler
+
+# ─────────────────────────── MODELS ────────────────────────────
+
+@dataclass
+class ReportTask:
+    id: int
+    priority: str
+    title: str
+    description: str
+    files: List[str] = field(default_factory=list)
+    implementation_steps: List[str] = field(default_factory=list)
+    expected_impact: str = ""
+    effort: str = ""
+    raw_section: str = ""
+
+@dataclass
+class FixPlan:
+    task_id: int
+    summary: str
+    risk_level: str
+    files_to_modify: List[str]
+    files_to_create: List[str] = field(default_factory=list)
+    validation_commands: List[str] = field(default_factory=list)
+    implementation_notes: List[str] = field(default_factory=list)
+    patch: str = ""
+
+@dataclass
+class PatchReviewResult:
+    approved: bool
+    risk_level: str
+    issues: List[str] = field(default_factory=list)
+    recommendations: List[str] = field(default_factory=list)
+
+@dataclass
+class RodokConfig:
+    ai_provider: str = "nvidia"
+    api_key: str = ""
+    base_url: str = "https://integrate.api.nvidia.com/v1"
+    model: str = ""
+    max_context_chars: int = 120000
+
+# ─────────────────────────── LOGGER ────────────────────────────
+
+def setup_logger(verbose: bool = False) -> logging.Logger:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(message)s",
+        datefmt="[%X]",
+        handlers=[RichHandler(rich_tracebacks=True, show_path=False)]
+    )
+    return logging.getLogger("rodok")
+
+logger = logging.getLogger("rodok")
+
+# ─────────────────────────── CONFIG ────────────────────────────
+
+def load_config() -> RodokConfig:
+    load_dotenv()
+    return RodokConfig(
+        ai_provider=os.getenv("AI_PROVIDER", "nvidia"),
+        api_key=os.environ.get("NVIDIA_API_KEY", ""),
+        base_url=os.getenv("NIM_BASE_URL", "https://integrate.api.nvidia.com/v1"),
+        model=os.getenv("NIM_MODEL", "meta/llama-3.1-70b-instruct"),
+        max_context_chars=int(os.getenv("RODOK_MAX_CONTEXT_CHARS", "120000"))
+    )
+
+# ─────────────────────────── SAFETY ────────────────────────────
+
+FORBIDDEN_PATHS = [".env", ".git", ".ssh", "node_modules", "venv", ".venv", "__pycache__"]
+FORBIDDEN_EXTENSIONS = [".pem", ".key"]
+FORBIDDEN_EXACT = ["id_rsa", "id_ed25519"]
+FORBIDDEN_COMMANDS = ["rm -rf", "curl ", "wget ", "sudo ", "chmod 777", "format ", "del /s", "Remove-Item"]
+
+def is_safe_path(path: str) -> bool:
+    normalized = path.replace("\\", "/")
+    parts = normalized.split("/")
+    for part in parts:
+        if part in FORBIDDEN_PATHS or part in FORBIDDEN_EXACT:
+            return False
+    return not any(normalized.endswith(ext) for ext in FORBIDDEN_EXTENSIONS)
+
+def validate_patch_paths(files_modified: List[str]) -> tuple:
+    for file in files_modified:
+        if not is_safe_path(file):
+            return False, f"Forbidden path detected: {file}"
+    return True, "Safe"
+
+def is_safe_command(cmd: str) -> bool:
+    cmd_lower = cmd.lower()
+    return not any(f.lower() in cmd_lower for f in FORBIDDEN_COMMANDS)
+
+# ─────────────────────────── GIT MANAGER ───────────────────────
+
+def is_git_repo(project_root: str) -> bool:
+    return os.path.isdir(os.path.join(project_root, ".git"))
+
+def has_uncommitted_changes(project_root: str) -> bool:
+    res = subprocess.run(["git", "status", "--porcelain"], cwd=project_root, capture_output=True, text=True)
+    return bool(res.stdout.strip())
+
+def create_branch(project_root: str, task_id: int, task_title: str) -> str:
+    safe_title = "".join(c if c.isalnum() else "-" for c in task_title.lower())
+    safe_title = "-".join(filter(None, safe_title.split("-")))[:30]
+    branch_name = f"rodok/fix-task-{task_id}-{safe_title}"
+    subprocess.run(["git", "checkout", "-B", branch_name], cwd=project_root, check=True, capture_output=True)
+    return branch_name
+
+def show_git_diff(project_root: str):
+    subprocess.run(["git", "diff"], cwd=project_root)
+
+def commit_changes(project_root: str, task_id: int, title: str):
+    msg = f"RODOK: Fix {title}\n\nTask: #{task_id}\nSource: Report.md\n\nGenerated by RODOK Dev Agent."
+    subprocess.run(["git", "add", "."], cwd=project_root, check=True)
+    subprocess.run(["git", "commit", "-m", msg], cwd=project_root, check=True)
+
+# ─────────────────────────── PATCHER ───────────────────────────
+
+def extract_patch(raw_patch: str) -> str:
+    match = re.search(r'```(?:diff|patch)?\n(.*?)\n```', raw_patch, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return raw_patch.strip()
+
+def save_patch(patch_content: str, project_root: str, task_id: int) -> str:
+    patch_dir = os.path.join(project_root, ".rodok", "patches")
+    os.makedirs(patch_dir, exist_ok=True)
+    filepath = os.path.join(patch_dir, f"task-{task_id}.patch")
+    with open(filepath, "w", encoding="utf-8") as f:
+        f.write(patch_content)
+    logger.info(f"Patch saved to {filepath}")
+    return filepath
+
+def validate_patch(patch_path: str, project_root: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "apply", "--check", patch_path],
+            cwd=project_root, capture_output=True, text=True
+        )
+        if res.returncode == 0:
+            logger.info("Patch check passed (git apply --check)")
+            return True
+        logger.error(f"Patch check failed:\n{res.stderr}")
+        return False
+    except Exception as e:
+        logger.error(f"Failed to check patch: {e}")
+        return False
+
+def apply_patch(patch_path: str, project_root: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "apply", patch_path],
+            cwd=project_root, capture_output=True, text=True
+        )
+        if res.returncode == 0:
+            logger.info("Patch applied successfully.")
+            return True
+        logger.error(f"Failed to apply patch:\n{res.stderr}")
+        return False
+    except Exception as e:
+        logger.error(f"Failed to apply patch: {e}")
+        return False
+
+# ─────────────────────────── VALIDATOR ─────────────────────────
+
+ALLOWED_COMMANDS = ["python -m compileall .", "pytest", "python -m pytest", "ruff check ."]
+
+def run_validation(project_root: str, commands: List[str]) -> bool:
+    success = True
+    for cmd in commands:
+        if cmd not in ALLOWED_COMMANDS:
+            logger.warning(f"Command not in allowlist, skipping: {cmd}")
+            continue
+        logger.info(f"Running validation: {cmd}")
+        try:
+            res = subprocess.run(cmd.split(), cwd=project_root, capture_output=True, text=True)
+            if res.returncode != 0:
+                logger.error(f"Validation failed: {cmd}\n{res.stdout}\n{res.stderr}")
+                success = False
+            else:
+                logger.info(f"Validation passed: {cmd}")
+        except FileNotFoundError:
+            logger.warning(f"Tool not found: {cmd}")
+        except Exception as e:
+            logger.error(f"Error running {cmd}: {e}")
+            success = False
+    return success
+
+# ─────────────────────────── PROJECT CONTEXT ───────────────────
+
+def _scan_lightly(project_root: str) -> List[str]:
+    found = []
+    for root, dirs, files in os.walk(project_root):
+        dirs[:] = [d for d in dirs if not d.startswith('.') and is_safe_path(d)]
+        for f in files:
+            if f.endswith('.py') or f.endswith('.md'):
+                rel_path = os.path.relpath(os.path.join(root, f), project_root)
+                if is_safe_path(rel_path):
+                    found.append(rel_path)
+            if len(found) >= 10:
+                return found
+    return found
+
+def get_project_context(project_root: str, task: ReportTask, max_chars: int) -> str:
+    context = ""
+    current_chars = 0
+    files_to_load = task.files or _scan_lightly(project_root)
+    if not task.files:
+        logger.warning("No files specified in task. Scanning lightly...")
+    for filepath in files_to_load:
+        filepath = filepath.strip("`'\" \n")
+        full_path = os.path.join(project_root, filepath)
+        if not is_safe_path(filepath):
+            logger.info(f"Skipping forbidden path: {filepath}")
+            continue
+        if not os.path.isfile(full_path):
+            logger.info(f"File not found: {filepath}")
+            continue
+        try:
+            with open(full_path, 'r', encoding='utf-8') as f:
+                content = f.read()
+            file_block = f"\n=== FILE: {filepath} ===\n{content}\n"
+            if current_chars + len(file_block) > max_chars:
+                logger.warning("Context limit reached. Skipping remaining files.")
+                context += f"\n[... Context truncated at {max_chars} chars ...]"
+                break
+            context += file_block
+            current_chars += len(file_block)
+        except UnicodeDecodeError:
+            logger.info(f"Skipping binary file: {filepath}")
+        except Exception as e:
+            logger.error(f"Error reading {filepath}: {e}")
+    return context
+
+# ─────────────────────────── REPORT PARSER ─────────────────────
+
+def _extract_section(block: str, header: str) -> str:
+    escaped = re.escape(header)
+    pattern = rf'\*\*{escaped}\*\*\s*\n(.*?)(?=\n\*\*|$)'
+    match = re.search(pattern, block, re.DOTALL)
+    return match.group(1).strip() if match else ""
+
+def _extract_section_inline(block: str, header: str) -> str:
+    escaped = re.escape(header)
+    pattern = rf'{escaped}\s*(.*?)(?=\n|$|\|)'
+    match = re.search(pattern, block)
+    return match.group(1).strip() if match else ""
+
+def parse_report(filepath: str) -> List[ReportTask]:
+    try:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            content = f.read()
+    except FileNotFoundError:
+        logger.error(f"Report file not found: {filepath}")
+        return []
+
+    tasks = []
+    blocks = re.split(r'\n(?=### )', content)
+    task_id_counter = 1
+
+    for block in blocks:
+        block = block.strip()
+        if not block.startswith('### '):
+            continue
+        match = re.match(r'###\s*(🔴|🟠|🟡|🟢)?\s*([A-Z]+)\s*#\d*:\s*(.*)', block.split('\n')[0])
+        if not match:
+            match = re.match(r'###\s*(🔴|🟠|🟡|🟢)?\s*([A-Z]+)\s*:\s*(.*)', block.split('\n')[0])
+        if not match:
+            continue
+        priority = match.group(2).strip()
+        title = match.group(3).strip()
+        if priority not in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']:
+            continue
+
+        description = _extract_section(block, "The Problem:") or _extract_section(block, "Technical Analysis:")
+        files_str = _extract_section_inline(block, "**File:**")
+        files = [f.strip('` ') for f in files_str.split(',')] if files_str else []
+        steps_raw = _extract_section(block, "Implementation Steps:")
+        steps = [s.strip() for s in steps_raw.split('\n') if s.strip() and re.match(r'^\d+\.', s.strip())]
+        impact = _extract_section_inline(block, "**Business Impact:**")
+        effort = _extract_section_inline(block, "**Effort Estimate:**")
+
+        tasks.append(ReportTask(
+            id=task_id_counter,
+            priority=priority,
+            title=title,
+            description=description,
+            files=files,
+            implementation_steps=steps,
+            expected_impact=impact,
+            effort=effort,
+            raw_section=block
+        ))
+        task_id_counter += 1
+
+    return tasks
+
+# ─────────────────────────── PROMPTS ───────────────────────────
+
+PLANNER_PROMPT = """You are RODOK, the RObust Developer Orchestrator Kontrol system.
+You are acting as a senior software engineer responsible for safely improving a local codebase.
+
+Rules:
+- Do not invent files that are not necessary.
+- Do not modify secrets, environment files, Git internals, or dependency lock files unless specifically requested.
+- Prefer small, reviewable changes.
+- Preserve existing public APIs when possible.
+- If the requested task is too risky, mark risk_level as HIGH and explain why.
+- Output strict JSON only. No markdown.
+
+Task:
+{task}
+
+Relevant project files:
+{project_context}
+
+Return JSON with this exact structure:
+{
+  "summary": "Short explanation of the proposed fix",
+  "risk_level": "LOW|MEDIUM|HIGH",
+  "files_to_modify": ["relative/path.py"],
+  "files_to_create": ["relative/new_file.py"],
+  "validation_commands": ["python -m compileall .", "pytest"],
+  "notes": ["Important note"]
+}
+"""
+
+PATCH_PROMPT = """You are RODOK, the RObust Developer Orchestrator Kontrol system.
+You are a senior software engineer generating a safe unified diff patch.
+
+Rules:
+- Output ONLY the unified diff patch. No markdown fences, no explanation.
+- Do not modify .env, .git, private keys, secrets, or virtual environments.
+- Keep changes minimal and reviewable.
+- The patch must be applicable using git apply.
+- Do not include TODOs, placeholders, or shell commands.
+
+Report task:
+{task}
+
+Fix plan:
+{fix_plan}
+
+Relevant source files:
+{project_context}
+
+Return only a unified diff patch.
+"""
+
+REVIEWER_PROMPT = """You are RODOK's safety reviewer.
+Review the following unified diff patch for correctness, safety, and risk.
+
+Check for: forbidden file modifications, secret exposure, destructive behavior,
+invalid imports, likely syntax errors, overly broad rewrites, mismatch with task.
+
+Return strict JSON only:
+{
+  "approved": true,
+  "risk_level": "LOW|MEDIUM|HIGH",
+  "issues": [],
+  "recommendations": []
+}
+
+Original task:
+{task}
+
+Patch:
+{patch}
+"""
+
+# ─────────────────────────── NIM CLIENT ────────────────────────
+
+def _parse_json_response(res: str) -> dict:
+    """Robustly extract JSON from AI response even if it has preamble text."""
+    match = re.search(r'(\{.*\})', res, re.DOTALL)
+    if match:
+        return json.loads(match.group(1))
+    raise ValueError(f"No JSON found in response: {res[:200]}")
+
+class NimClient:
+    def __init__(self, config: RodokConfig):
+        self.config = config
+        self.client = OpenAI(base_url=config.base_url, api_key=config.api_key)
+        self.model = config.model
+
+    def _call(self, system_prompt: str, user_prompt: str) -> str:
+        logger.debug("Calling NIM API...")
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.2
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            logger.error(f"NIM API call failed: {e}")
+            raise
+
+    def generate_plan(self, task: str, project_context: str) -> FixPlan:
+        prompt = PLANNER_PROMPT.replace("{task}", task).replace("{project_context}", project_context)
+        res = self._call("You output strict JSON.", prompt)
+        try:
+            data = _parse_json_response(res)
+            return FixPlan(
+                task_id=0,
+                summary=data.get("summary", ""),
+                risk_level=data.get("risk_level", "UNKNOWN"),
+                files_to_modify=data.get("files_to_modify", []),
+                files_to_create=data.get("files_to_create", []),
+                validation_commands=data.get("validation_commands", []),
+                implementation_notes=data.get("notes", []),
+                patch=""
+            )
+        except Exception as e:
+            logger.error(f"Failed to parse plan JSON: {e}\nRaw output: {res}")
+            raise
+
+    def generate_patch(self, task: str, fix_plan: str, project_context: str) -> str:
+        prompt = PATCH_PROMPT.replace("{task}", task).replace("{fix_plan}", fix_plan).replace("{project_context}", project_context)
+        return self._call("You output only unified diff patches.", prompt)
+
+    def review_patch(self, task: str, patch: str) -> PatchReviewResult:
+        prompt = REVIEWER_PROMPT.replace("{task}", task).replace("{patch}", patch)
+        res = self._call("You output strict JSON.", prompt)
+        try:
+            data = _parse_json_response(res)
+            return PatchReviewResult(
+                approved=data.get("approved", False),
+                risk_level=data.get("risk_level", "HIGH"),
+                issues=data.get("issues", []),
+                recommendations=data.get("recommendations", [])
+            )
+        except Exception as e:
+            logger.error(f"Failed to parse review JSON: {e}\nRaw output: {res}")
+            raise
+
+# ─────────────────────────── PLANNER ───────────────────────────
+
+def plan_fix(task: ReportTask, project_context: str, client: NimClient) -> FixPlan:
+    logger.info(f"Generating fix plan for Task {task.id}...")
+    task_text = f"Title: {task.title}\nPriority: {task.priority}\nDescription: {task.description}\n"
+    if task.implementation_steps:
+        task_text += "Suggested Steps:\n" + "\n".join(task.implementation_steps)
+    plan = client.generate_plan(task_text, project_context)
+    plan.task_id = task.id
+    return plan
+
+# ─────────────────────────── PRIORITY ICON ─────────────────────
+
+def _priority_icon(priority: str) -> str:
+    return {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🟢"}.get(priority, "⚪")
+
+# ─────────────────────────── FIX HANDLER ───────────────────────
+
+def handle_fix(args, config: RodokConfig, client: NimClient):
+    tasks = parse_report(args.report)
+    if not tasks:
+        logger.error("No tasks found in report.")
+        sys.exit(1)
+
+    selected_tasks = []
+    if args.task:
+        selected_tasks = [t for t in tasks if t.id == args.task]
+        if not selected_tasks:
+            logger.error(f"Task {args.task} not found.")
+            sys.exit(1)
+    elif args.critical_only:
+        selected_tasks = [t for t in tasks if t.priority == "CRITICAL"]
+    elif args.interactive:
+        print(f"\nFound {len(tasks)} tasks:\n")
+        for t in tasks:
+            print(f"  [{t.id}] {_priority_icon(t.priority)} {t.priority} - {t.title}")
+        try:
+            choice = input("\nSelect task ID to fix: ")
+            selected_tasks = [t for t in tasks if t.id == int(choice)]
+        except Exception:
+            logger.error("Invalid choice.")
+            sys.exit(1)
+    else:
+        logger.error("Please specify --task, --critical-only, or --interactive.")
+        sys.exit(1)
+
+    if not selected_tasks:
+        logger.error("No matching tasks found.")
+        sys.exit(1)
+
+    task = selected_tasks[0]
+    logger.info(f"Selected: [{task.id}] {task.title}")
+
+    if not is_git_repo(args.project):
+        logger.error("Project must be a git repository.")
+        sys.exit(1)
+    if has_uncommitted_changes(args.project):
+        logger.error("Working tree has uncommitted changes. Please commit or stash first.")
+        sys.exit(1)
+
+    logger.info(f"Creating branch for task {task.id}...")
+    branch_name = create_branch(args.project, task.id, task.title)
+    logger.info(f"Branch: {branch_name}")
+
+    logger.info("Loading project context...")
+    context = get_project_context(args.project, task, config.max_context_chars)
+
+    logger.info("Generating plan with NVIDIA NIM...")
+    plan = plan_fix(task, context, client)
+    logger.info(f"Plan: {plan.summary} | Risk: {plan.risk_level}")
+
+    logger.info("Generating patch...")
+    task_text = f"Title: {task.title}\nDescription: {task.description}"
+    plan_text = json.dumps(plan.__dict__, indent=2)
+    raw_patch = client.generate_patch(task_text, plan_text, context)
+    patch = extract_patch(raw_patch)
+
+    logger.info("Running safety checks...")
+    is_safe, reason = validate_patch_paths(plan.files_to_modify + plan.files_to_create)
+    if not is_safe:
+        logger.error(f"Safety check failed: {reason}")
+        sys.exit(1)
+
+    patch_path = save_patch(patch, args.project, task.id)
+
+    if args.dry_run and not args.apply:
+        print("\n" + "─" * 60)
+        print(patch)
+        print("─" * 60)
+        logger.info("Dry run complete. Patch NOT applied.")
+        sys.exit(0)
+
+    if args.interactive:
+        print("\n" + "─" * 60)
+        print(patch)
+        print("─" * 60)
+        choice = input("\nApply this patch? [y/N] ")
+        if choice.lower() != 'y':
+            logger.info("Aborted.")
+            sys.exit(0)
+
+    logger.info("Validating patch with git apply --check...")
+    if not validate_patch(patch_path, args.project):
+        sys.exit(1)
+
+    logger.info("Applying patch...")
+    if not apply_patch(patch_path, args.project):
+        sys.exit(1)
+
+    logger.info("Running validation commands...")
+    if not run_validation(args.project, plan.validation_commands):
+        logger.error("Validation failed. Roll back with: git restore .")
+        sys.exit(1)
+
+    show_git_diff(args.project)
+
+    if args.interactive:
+        choice = input("\nCommit changes? [y/N] ")
+        if choice.lower() == 'y':
+            commit_changes(args.project, task.id, task.title)
+            logger.info("Committed successfully.")
+
+# ─────────────────────────── CLI ENTRY POINT ───────────────────
+
+class DummyArgs:
+    def __init__(self, report, project, interactive=True):
+        self.report = report
+        self.project = project
+        self.interactive = interactive
+        self.task = None
+        self.critical_only = False
+        self.dry_run = False
+        self.apply = False
+
+def interactive_menu(config: RodokConfig, client: NimClient):
+    while True:
+        print("\n" + "═" * 55)
+        print("  RODOK COMMAND CENTRE")
+        print("═" * 55)
+        print("  1. Fix Dev")
+        print("  2. Exit")
+        choice = input("\nSelect an option: ").strip()
+        
+        if choice == "2":
+            print("Exiting RODOK. Goodbye!")
+            sys.exit(0)
+            
+        elif choice == "1":
+            proj_dir = input("Enter project directory [default: .]: ").strip() or "."
+            if not os.path.isdir(proj_dir):
+                print(f"Directory not found: {proj_dir}")
+                continue
+                
+            md_files = [f for f in os.listdir(proj_dir) if f.endswith(".md")]
+            if not md_files:
+                print(f"No Markdown (.md) reports found in {proj_dir}")
+                continue
+                
+            print("\nFound the following reports:")
+            for idx, f in enumerate(md_files, 1):
+                print(f"  {idx}. {f}")
+            print(f"  0. Go Back")
+            
+            rep_choice = input("\nSelect a report to inspect: ").strip()
+            if rep_choice == "0" or not rep_choice.isdigit():
+                continue
+                
+            idx = int(rep_choice) - 1
+            if idx < 0 or idx >= len(md_files):
+                print("Invalid selection.")
+                continue
+                
+            selected_report = os.path.join(proj_dir, md_files[idx])
+            
+            # Inspect Report
+            tasks = parse_report(selected_report)
+            if not tasks:
+                print(f"No tasks found in {selected_report}")
+                continue
+                
+            print(f"\n{'─'*55}")
+            print(f"  REPORT DETAILS: {md_files[idx]}")
+            print(f"{'─'*55}")
+            for t in tasks:
+                print(f"  [{t.id:>2}] {_priority_icon(t.priority)} {t.priority:<8}  {t.title}")
+            print(f"{'─'*55}")
+            
+            confirm = input("\nConfirm you want to go ahead and dev this report? [y/N]: ").strip().lower()
+            if confirm == 'y':
+                args = DummyArgs(report=selected_report, project=proj_dir, interactive=True)
+                handle_fix(args, config, client)
+            else:
+                print("Returning to main menu...")
+        else:
+            print("Invalid option.")
+
+def main():
+    setup_logger(verbose=False)
+    config = load_config()
+    if not config.api_key:
+        logger.error("NVIDIA_API_KEY is not set. Copy .env.example to .env and add your key.")
+        sys.exit(1)
+        
+    client = NimClient(config)
+    
+    # If run with arguments, we could keep standard argparse, but per request we launch menu:
+    if len(sys.argv) > 1:
+        print("Note: Argument passing is disabled. Entering interactive menu...")
+        
+    try:
+        interactive_menu(config, client)
+    except KeyboardInterrupt:
+        print("\nExiting RODOK. Goodbye!")
+        sys.exit(0)
+
+if __name__ == "__main__":
+    main()
